@@ -1,8 +1,9 @@
-name: CI/CD
+name: Caller example CI/CD
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
   pull_request:
     branches: [main]
 
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-cd-${{ github.ref }}
+  group: caller-example-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -19,6 +20,7 @@ jobs:
     uses: PreciousDipe/centralised-reusable-pipeline/.github/workflows/reusable-build-and-test.yml@v1
     with:
       test-command: npm test
+      working-directory: caller-example
 
   image:
     name: Docker image
@@ -29,6 +31,7 @@ jobs:
       id-token: write
     with:
       image-name: test-app
+      context: caller-example
       registry: ${{ vars.ECR_REGISTRY }}
       push: ${{ github.event_name == 'push' }}
       aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
@@ -44,9 +47,9 @@ jobs:
       contents: read
       id-token: write
     with:
-      chart-path: chart
+      chart-path: caller-example/chart
       namespace: prod
-      values-file: chart/values.yaml
+      values-file: caller-example/chart/values.yaml
       release-name: test-app
       image-tag: ${{ needs.image.outputs.image }}
       image-tag-key: image

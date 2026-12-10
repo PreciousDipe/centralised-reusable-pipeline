@@ -35,9 +35,9 @@ variable "node_count" {
 }
 
 variable "github_repository" {
-  description = "The team repo (owner/name) running caller-example's ci-cd.yml, whose jobs may assume the deploy role"
+  description = "Repository (owner/name) whose caller-example pipeline may assume the deploy role"
   type        = string
-  default     = "PreciousDipe/caller-example"
+  default     = "PreciousDipe/centralised-reusable-pipeline"
 }
 
 variable "github_subjects" {
