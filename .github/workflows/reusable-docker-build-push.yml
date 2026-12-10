@@ -1,0 +1,178 @@
+name: Docker build and push
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Repository name of the image
+        type: string
+        required: true
+      registry:
+        description: Registry host
+        type: string
+        required: true
+      context:
+        description: Docker build context
+        type: string
+        default: .
+      dockerfile:
+        description: Path to the Dockerfile
+        type: string
+        default: ""
+      tag:
+        description: Image tag. Empty means the full commit SHA
+        type: string
+        default: ""
+      build-args:
+        description: Build arguments, one KEY=VALUE per line
+        type: string
+        default: ""
+      push:
+        description: Push the image. Set false on pull requests to only build and scan
+        type: boolean
+        default: true
+      aws-role-arn:
+        description: IAM role to assume with OIDC for Amazon ECR. Leave empty to log in with registry-username and registry-password
+        type: string
+        default: ""
+      aws-region:
+        description: AWS region of the ECR registry
+        type: string
+        default: us-east-1
+    secrets:
+      registry-username:
+        description: Registry user, for registries that don't use OIDC
+        required: false
+      registry-password:
+        description: Registry password or token, for registries that don't use OIDC
+        required: false
+    outputs:
+      image:
+        description: Full image reference, registry/name:tag
+        value: ${{ jobs.build.outputs.image }}
+      tag:
+        description: The tag that was built
+        value: ${{ jobs.build.outputs.tag }}
+      digest:
+        description: The pushed image's sha256 digest (empty when push is false)
+        value: ${{ jobs.build.outputs.digest }}
+      critical-vulnerabilities:
+        description: Number of critical vulnerabilities Trivy found in the image (the job fails if it isn't 0)
+        value: ${{ jobs.build.outputs.critical-vulnerabilities }}
+      high-vulnerabilities:
+        description: Number of high vulnerabilities Trivy found in the image (reported, not blocking)
+        value: ${{ jobs.build.outputs.high-vulnerabilities }}
+
+jobs:
+  build:
+    name: Build, scan and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TRIVY_IMAGE: aquasec/trivy:0.76.2
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+      critical-vulnerabilities: ${{ steps.scan.outputs.critical }}
+      high-vulnerabilities: ${{ steps.scan.outputs.high }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Work out the image name and tag
+        id: meta
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag="${TAG:-$GITHUB_SHA}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=${REGISTRY%/}/$IMAGE_NAME:$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build (multi-stage Dockerfile)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          args=()
+          while IFS= read -r line; do
+            [ -n "$line" ] && args+=(--build-arg "$line")
+          done <<< "$BUILD_ARGS"
+          docker build "${args[@]}" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.source="$SOURCE_URL" \
+            -f "${DOCKERFILE:-$CONTEXT/Dockerfile}" -t "$IMAGE" "$CONTEXT"
+
+      - name: "Gate: image scan (Trivy, blocks on critical)"
+        id: scan
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          trivy() { docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache "$TRIVY_IMAGE" "$@"; }
+          trivy image --severity HIGH,CRITICAL --no-progress "$IMAGE"
+          trivy image --severity HIGH,CRITICAL --format json --no-progress --quiet "$IMAGE" > "$RUNNER_TEMP/trivy.json"
+          count() { jq --arg s "$1" '[.Results[]?.Vulnerabilities[]? | select(.Severity == $s)] | length' "$RUNNER_TEMP/trivy.json"; }
+          critical=$(count CRITICAL)
+          high=$(count HIGH)
+          echo "critical=$critical" >> "$GITHUB_OUTPUT"
+          echo "high=$high" >> "$GITHUB_OUTPUT"
+          echo "### Image scan: $critical critical, $high high vulnerabilities in \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$critical" -gt 0 ]; then
+            echo "::error::$critical critical vulnerabilities in $IMAGE"
+            exit 1
+          fi
+
+      - name: Sign in to AWS (OIDC, no stored keys)
+        if: inputs.push && inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Log in to the registry
+        if: inputs.push
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          USE_OIDC: ${{ inputs.aws-role-arn != '' }}
+          REGISTRY_USERNAME: ${{ secrets.registry-username }}
+          REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+        run: |
+          host="${REGISTRY%%/*}"
+          if [ "$USE_OIDC" = true ]; then
+            aws ecr get-login-password | docker login --username AWS --password-stdin "$host"
+          elif [ -n "$REGISTRY_USERNAME" ] && [ -n "$REGISTRY_PASSWORD" ]; then
+            echo "$REGISTRY_PASSWORD" | docker login --username "$REGISTRY_USERNAME" --password-stdin "$host"
+          else
+            echo "::error::Set aws-role-arn, or pass the registry-username and registry-password secrets"
+            exit 1
+          fi
+
+      - name: Push with the tag
+        id: push
+        if: inputs.push
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "$IMAGE is already in the registry, skipping the push"
+            digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')
+          else
+            docker push "$IMAGE"
+            digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+            digest="${digest#*@}"
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "### Pushed \`$IMAGE\` (\`$digest\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of the registry
+        if: always() && inputs.push
+        env:
+          REGISTRY: ${{ inputs.registry }}
+        run: docker logout "${REGISTRY%%/*}" || true

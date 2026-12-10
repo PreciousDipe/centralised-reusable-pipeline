@@ -1,0 +1,83 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build and test
+    uses: PreciousDipe/centralised-reusable-pipeline/.github/workflows/reusable-build-and-test.yml@v1
+    with:
+      test-command: npm test
+
+  image:
+    name: Docker image
+    needs: test
+    uses: PreciousDipe/centralised-reusable-pipeline/.github/workflows/reusable-docker-build-push.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      image-name: test-app
+      registry: ${{ vars.ECR_REGISTRY }}
+      push: ${{ github.event_name == 'push' }}
+      aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+      build-args: |
+        APP_VERSION=${{ github.sha }}
+
+  deploy:
+    name: Deploy to prod
+    needs: image
+    if: github.event_name == 'push'
+    uses: PreciousDipe/centralised-reusable-pipeline/.github/workflows/reusable-deploy-to-kubernetes.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      chart-path: chart
+      namespace: prod
+      values-file: chart/values.yaml
+      release-name: test-app
+      image-tag: ${{ needs.image.outputs.image }}
+      image-tag-key: image
+      create-namespace: true
+      environment: production
+      cluster-name: ${{ vars.EKS_CLUSTER_NAME }}
+      aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
+
+  summary:
+    name: Pipeline summary
+    needs: [test, image, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the summary
+        env:
+          VULNERABLE_DEPENDENCIES: ${{ needs.test.outputs.vulnerable-dependencies }}
+          COVERAGE: ${{ needs.test.outputs.coverage }}
+          CRITICAL: ${{ needs.image.outputs.critical-vulnerabilities }}
+          HIGH: ${{ needs.image.outputs.high-vulnerabilities }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          DEPLOY_STATUS: ${{ needs.deploy.outputs.status }}
+          REVISION: ${{ needs.deploy.outputs.revision }}
+        run: |
+          {
+            echo "### Pipeline summary"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Vulnerable dependencies (high + critical) | ${VULNERABLE_DEPENDENCIES:-n/a} |"
+            echo "| Test coverage | ${COVERAGE:-n/a}${COVERAGE:+%} |"
+            echo "| Image vulnerabilities | ${CRITICAL:-n/a} critical, ${HIGH:-n/a} high |"
+            echo "| Image | \`${IMAGE:-n/a}\` |"
+            echo "| Prod deploy | ${DEPLOY_STATUS:-not deployed}${REVISION:+, revision $REVISION} |"
+          } >> "$GITHUB_STEP_SUMMARY"

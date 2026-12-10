@@ -1,0 +1,179 @@
+name: Deploy to Kubernetes
+
+on:
+  workflow_call:
+    inputs:
+      chart-path:
+        description: Path to the Helm chart in the calling repo
+        type: string
+        required: true
+      namespace:
+        description: Kubernetes namespace to deploy to
+        type: string
+        required: true
+      values-file:
+        description: Values file for this environment, e.g. k8s/values-staging.yaml. Empty means the chart's defaults only
+        type: string
+        default: ""
+      release-name:
+        description: Helm release name. Empty means the chart folder's name
+        type: string
+        default: ""
+      image-tag:
+        description: Image tag to deploy, usually the tag output of docker-build-push. Empty leaves the chart's value alone
+        type: string
+        default: ""
+      image-tag-key:
+        description: The chart value that holds the image tag
+        type: string
+        default: image.tag
+      environment:
+        description: GitHub environment for the job (approvals and environment secrets). Empty means none
+        type: string
+        default: ""
+      cluster-name:
+        description: EKS cluster name. Used with aws-role-arn. Leave empty to use the kubeconfig secret instead
+        type: string
+        default: ""
+      aws-role-arn:
+        description: IAM role to assume with OIDC for EKS
+        type: string
+        default: ""
+      aws-region:
+        description: AWS region of the EKS cluster
+        type: string
+        default: us-east-1
+      timeout:
+        description: How long Helm waits for the release to become ready before it rolls back
+        type: string
+        default: 10m
+      create-namespace:
+        description: Create the namespace if it doesn't exist yet
+        type: boolean
+        default: false
+    secrets:
+      kubeconfig:
+        description: Kubeconfig file content, for clusters that aren't EKS
+        required: false
+      secret-values:
+        description: Extra Helm values in YAML that must not be in the repo, such as passwords
+        required: false
+    outputs:
+      release-name:
+        description: The Helm release that was deployed
+        value: ${{ jobs.deploy.outputs.release-name }}
+      revision:
+        description: The Helm revision number after the deploy
+        value: ${{ jobs.deploy.outputs.revision }}
+      status:
+        description: The Helm release status after the deploy, e.g. deployed
+        value: ${{ jobs.deploy.outputs.status }}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.namespace }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.namespace }}
+      cancel-in-progress: false
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      CHART_PATH: ${{ inputs.chart-path }}
+    outputs:
+      release-name: ${{ steps.release.outputs.name }}
+      revision: ${{ steps.result.outputs.revision }}
+      status: ${{ steps.result.outputs.status }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign in to AWS (OIDC, no stored keys)
+        if: inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.0
+
+      - name: Connect to the cluster
+        env:
+          CLUSTER_NAME: ${{ inputs.cluster-name }}
+          AWS_REGION: ${{ inputs.aws-region }}
+          KUBECONFIG_CONTENT: ${{ secrets.kubeconfig }}
+        run: |
+          if [ -n "$CLUSTER_NAME" ]; then
+            aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+          elif [ -n "$KUBECONFIG_CONTENT" ]; then
+            umask 077
+            printf '%s\n' "$KUBECONFIG_CONTENT" > "$RUNNER_TEMP/kubeconfig"
+            echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          else
+            echo "::error::Set cluster-name (with aws-role-arn), or pass the kubeconfig secret"
+            exit 1
+          fi
+
+      - name: Work out the release name
+        id: release
+        env:
+          RELEASE_NAME: ${{ inputs.release-name }}
+        run: echo "name=${RELEASE_NAME:-$(basename "$CHART_PATH")}" >> "$GITHUB_OUTPUT"
+
+      - name: Write the secret values
+        env:
+          SECRET_VALUES: ${{ secrets.secret-values }}
+        run: |
+          umask 077
+          if [ -n "$SECRET_VALUES" ]; then
+            printf '%s\n' "$SECRET_VALUES" > "$RUNNER_TEMP/secret-values.yaml"
+          else
+            echo '{}' > "$RUNNER_TEMP/secret-values.yaml"
+          fi
+
+      - name: Helm upgrade --install
+        env:
+          RELEASE: ${{ steps.release.outputs.name }}
+          VALUES_FILE: ${{ inputs.values-file }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          IMAGE_TAG_KEY: ${{ inputs.image-tag-key }}
+          TIMEOUT: ${{ inputs.timeout }}
+          CREATE_NAMESPACE: ${{ inputs.create-namespace }}
+        run: |
+          args=()
+          [ "$CREATE_NAMESPACE" = true ] && args+=(--create-namespace)
+          [ -n "$VALUES_FILE" ] && args+=(-f "$VALUES_FILE")
+          args+=(-f "$RUNNER_TEMP/secret-values.yaml")
+          [ -n "$IMAGE_TAG" ] && args+=(--set-string "$IMAGE_TAG_KEY=$IMAGE_TAG")
+          helm upgrade --install "$RELEASE" "$CHART_PATH" -n "$NAMESPACE" "${args[@]}" \
+            --rollback-on-failure --wait --timeout "$TIMEOUT" --history-max 20
+
+      - name: Release result
+        id: result
+        env:
+          RELEASE: ${{ steps.release.outputs.name }}
+        run: |
+          status=$(helm status "$RELEASE" -n "$NAMESPACE" -o json)
+          revision=$(jq -r '.version' <<< "$status")
+          state=$(jq -r '.info.status' <<< "$status")
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "status=$state" >> "$GITHUB_OUTPUT"
+          echo "### Deployed \`$RELEASE\` to \`$NAMESPACE\`, revision $revision ($state)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release status
+        if: always()
+        env:
+          RELEASE: ${{ steps.release.outputs.name }}
+        run: |
+          helm status "$RELEASE" -n "$NAMESPACE" || true
+          kubectl -n "$NAMESPACE" get pods,svc || true
+
+      - name: Remove the secret files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/secret-values.yaml" "$RUNNER_TEMP/kubeconfig"

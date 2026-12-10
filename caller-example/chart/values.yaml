@@ -1,0 +1,13 @@
+# Full image reference (registry/name:tag). The pipeline sets it from docker-build-push's image output.
+image: ""
+
+replicaCount: 2
+port: 3000
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

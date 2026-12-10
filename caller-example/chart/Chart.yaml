@@ -1,0 +1,6 @@
+apiVersion: v2
+name: test-app
+description: Tiny app used to test the reusable deploy workflow
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
