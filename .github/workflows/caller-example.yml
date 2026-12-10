@@ -33,7 +33,7 @@ jobs:
       image-name: test-app
       context: caller-example
       registry: ${{ vars.ECR_REGISTRY }}
-      push: ${{ github.event_name == 'push' }}
+      push: ${{ github.event_name != 'pull_request' }}
       aws-role-arn: ${{ vars.AWS_ROLE_ARN }}
       build-args: |
         APP_VERSION=${{ github.sha }}
@@ -41,7 +41,7 @@ jobs:
   deploy:
     name: Deploy to prod
     needs: image
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     uses: PreciousDipe/centralised-reusable-pipeline/.github/workflows/reusable-deploy-to-kubernetes.yml@v1
     permissions:
       contents: read
